@@ -135,14 +135,14 @@ jobs:
 
   build:
     needs: sync
-    if: always() && (github.event_name == 'push' || needs.sync.outputs.run_build == 'true')
+    if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.sync.outputs.run_build == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'push' && github.sha || needs.sync.outputs.sha }}
+          ref: ${{ github.event_name == 'push' && github.sha || (github.event_name == 'workflow_dispatch' && github.ref || needs.sync.outputs.sha) }}
           persist-credentials: false
 
       - uses: actions/setup-java@v4
@@ -178,7 +178,15 @@ jobs:
         env:
           VNAME: ${{ steps.version.outputs.vname }}
           VCODE: ${{ steps.version.outputs.vcode }}
-        run: ./gradlew -PdroidVersionName="$VNAME" -PdroidVersionCode="$VCODE" testDebugUnitTest lintDebug
+        run: ./gradlew -PdroidVersionName="$VNAME" -PdroidVersionCode="$VCODE" testDebugUnitTest lintDebug assembleDebug
+
+      - name: Upload debug APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: droid-debug-apks
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Configure signing key
         env:
