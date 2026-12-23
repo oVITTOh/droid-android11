@@ -19,13 +19,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
+
       - uses: gradle/actions/setup-gradle@v4
+
       - name: Test, lint and build (unsigned, pull requests)
         run: ./gradlew testDebugUnitTest lintDebug assembleDebug
+
+      - name: Upload debug APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: droid-debug-apks
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
 
   sync:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -42,10 +53,12 @@ jobs:
           ref: main
           fetch-depth: 0
           token: ${{ github.token }}
+
       - name: Configure git
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
       - name: Sync with upstream
         id: sync
         env:
@@ -61,11 +74,12 @@ jobs:
             echo "::error::Could not fetch upstream main."
             exit 1
           fi
-          # Make sure the remote-tracking ref exists even if this Git wrote only FETCH_HEAD.
+
           git rev-parse --verify --quiet refs/remotes/upstream/main >/dev/null || git fetch upstream || { echo "::error::Could not resolve upstream/main."; exit 1; }
 
           ahead=$(git rev-list --count HEAD..upstream/main) || { echo "::error::Could not compare with upstream/main."; exit 1; }
           echo "Upstream commits not in HEAD: $ahead"
+
           if [ "$ahead" -eq 0 ]; then
             echo "Already up to date with upstream."
             emit
@@ -74,11 +88,9 @@ jobs:
 
           upstream_sha=$(git rev-parse --short upstream/main)
           upstream_full=$(git rev-parse upstream/main)
-          # Files that CI executes or ships with the signing secrets present are never auto-merged from upstream:
-          # workflow files can't be pushed by GITHUB_TOKEN anyway, and Gradle/native/proot/tool scripts run with the
-          # decoded keystore and keystore.properties in the workspace, so an upstream change there needs a human's
-          # eyes. Diff only the commits upstream added since the merge base, so this fork's own differences don't count.
+
           guarded_changes=$(git diff --name-only HEAD...upstream/main -- .github/workflows build.gradle.kts settings.gradle.kts gradle.properties gradlew gradlew.bat gradle app/build.gradle.kts app/proguard-rules.pro app/src/main/cpp app/src/main/jniLibs tools/proot)
+
           if [ -z "$guarded_changes" ]; then
             if git merge --no-edit upstream/main; then
               if ! git push origin HEAD:main; then
@@ -91,6 +103,7 @@ jobs:
               emit
               exit 0
             fi
+
             conflicts=$(git diff --name-only --diff-filter=U || true)
             git merge --abort || true
             echo "Merge conflict with upstream $upstream_sha:"
@@ -109,6 +122,7 @@ jobs:
           conflict_list=$(printf '%s\n' "$conflicts" | sed 's/^/- /')
           body=$(printf 'Automatic sync with upstream https://github.com/AlexanderDetkov/droid did not update main: %s.\n\n%s\n\n%s\n\nResolve the conflicts locally, or merge upstream manually and push to main.\n' "$reason" "$files_label" "$conflict_list")
           existing=$(gh issue list --state open --limit 100 --json title --jq '[.[] | select(.title == "Upstream sync needs manual resolution")] | length' 2>/dev/null || echo 0)
+
           if [ "${existing:-0}" = "0" ]; then
             if ! gh issue create --title "$title" --body "$body"; then
               echo "::warning::Could not create the upstream sync issue; resolve the conflict manually."
@@ -116,6 +130,7 @@ jobs:
           else
             echo "An open issue '$title' already exists."
           fi
+
           emit
 
   build:
@@ -127,39 +142,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # On schedule/dispatch build exactly the commit the sync job pushed (not whatever main is by checkout time).
           ref: ${{ github.event_name == 'push' && github.sha || needs.sync.outputs.sha }}
           persist-credentials: false
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
+
       - uses: gradle/actions/setup-gradle@v4
+
       - name: Compute version
         id: version
         run: |
           set -euo pipefail
-          # Fallback versionName in app/build.gradle.kts:
-          # versionName = (providers.gradleProperty("droidVersionName").orNull ?: "0.12.0")
           BASE=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=.*orNull[[:space:]]*\?:[[:space:]]*"([0-9][^"]*)".*/\1/p' app/build.gradle.kts | head -n1)
+
           if [ -z "$BASE" ]; then
             BASE=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([0-9][^"]*)".*/\1/p' app/build.gradle.kts | head -n1)
           fi
+
           if [ -z "$BASE" ]; then
             echo "::error::Could not read the fallback versionName from app/build.gradle.kts"
             exit 1
           fi
+
           VNAME="${BASE}.${GITHUB_RUN_NUMBER}"
           VCODE=$((100 + GITHUB_RUN_NUMBER))
           echo "Base version: $BASE"
           echo "Release version: v$VNAME (versionCode $VCODE)"
           echo "vname=$VNAME" >> "$GITHUB_OUTPUT"
           echo "vcode=$VCODE" >> "$GITHUB_OUTPUT"
+
       - name: Test and lint (unsigned, no signing credentials present)
         env:
           VNAME: ${{ steps.version.outputs.vname }}
           VCODE: ${{ steps.version.outputs.vcode }}
         run: ./gradlew -PdroidVersionName="$VNAME" -PdroidVersionCode="$VCODE" testDebugUnitTest lintDebug
+
       - name: Configure signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -174,9 +194,9 @@ jobs:
               exit 1
             fi
           done
-          # Base64 pasted from Windows may carry CRLF: strip whitespace before decoding.
+
           printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n \t' | base64 -d > "$RUNNER_TEMP/release.jks"
-          # Write Java properties with proper escaping (backslashes, leading/trailing spaces, control chars).
+
           python3 - <<'PY'
           import os
 
@@ -205,15 +225,18 @@ jobs:
               ('keyAlias', os.environ['KEY_ALIAS']),
               ('keyPassword', os.environ['KEY_PASSWORD']),
           ]
+
           with open('keystore.properties', 'w') as f:
               for key, value in fields:
                   f.write(key + '=' + esc(value) + '\n')
           PY
+
       - name: Build signed release (no tests run with signing files present)
         env:
           VNAME: ${{ steps.version.outputs.vname }}
           VCODE: ${{ steps.version.outputs.vcode }}
         run: ./gradlew -PdroidVersionName="$VNAME" -PdroidVersionCode="$VCODE" assembleRelease
+
       - name: Collect release APKs
         run: |
           set -euo pipefail
@@ -221,14 +244,18 @@ jobs:
           cp app/build/outputs/apk/release/app-arm64-v8a-release*.apk out/droid-arm64.apk
           cp app/build/outputs/apk/release/app-x86_64-release*.apk out/droid-x86_64.apk
           ls -lh out
+
       - name: Remove signing files from the workspace
         run: rm -f keystore.properties "$RUNNER_TEMP/release.jks"
+
       - name: Pack proot and talloc sources
         run: tools/proot/build.sh --source out/proot-source.tar.gz
+
       - uses: actions/upload-artifact@v4
         with:
           name: droid-release-apk
           path: out/*
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -237,8 +264,8 @@ jobs:
           set -euo pipefail
           BUILT=$(git rev-parse HEAD)
           NOTES="Automated build from commit ${BUILT} (run ${GITHUB_RUN_ID}). Signed release APK for Android 12+."
+
           if gh release view "v$VNAME" >/dev/null 2>&1; then
-            # A re-run of the same run re-uploads and refreshes the release instead of failing on an existing tag.
             gh release upload "v$VNAME" out/* --clobber
             gh release edit "v$VNAME" --notes "$NOTES"
           else
